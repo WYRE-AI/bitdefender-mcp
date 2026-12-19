@@ -3,6 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { createServer } from './server.js';
 import { runWithCredentials } from './client.js';
 import { logger } from './utils/logger.js';
+import { MAX_REQUEST_BODY_BYTES } from './input-limits.js';
 import { verifyS2sHeader, S2S_HEADER } from './s2s-verify.js';
 
 /**
@@ -110,25 +111,27 @@ function resolveListenHost(s2sSecret: string): string {
 /**
  * Start the Bitdefender MCP Streamable HTTP server.
  *
- * Fails closed: a missing or blank CONDUIT_S2S_SECRET logs an error and calls
- * process.exit(1) before anything listens. MCP_ALLOW_INSECURE_DEV=1 bypasses
- * only a missing or blank secret: it skips X-Gateway-S2S and binds 127.0.0.1
- * only. A placeholder or otherwise unusable secret always exits, with or
- * without that flag. With a secret, every /mcp request must carry a valid
+ * Fails closed: a missing or empty CONDUIT_S2S_SECRET logs an error and calls
+ * process.exit(1) before anything listens. MCP_ALLOW_INSECURE_DEV=1 permits only
+ * a missing or empty secret; it skips X-Gateway-S2S and binds 127.0.0.1 only.
+ * A known placeholder never permits that bypass and always exits, with or
+ * without the flag. With a secret, every /mcp request must carry a valid
  * X-Gateway-S2S header; /health stays unauthenticated.
  *
  * @returns The listening `Server`, once `listen` has succeeded.
  * @throws Rejects with the bind error (for example EADDRINUSE or EACCES) if
  *   the port cannot be bound.
  */
-export async function startHttpTransport(): Promise<Server> {
+export async function startHttpServer(): Promise<Server> {
   const s2sSecret = resolveS2sSecret();
   const port = parseInt(process.env.MCP_HTTP_PORT || '8080', 10);
   const host = resolveListenHost(s2sSecret);
   const isGatewayMode = process.env.AUTH_MODE === 'gateway';
 
   const httpServer = createHttpServer(async (req, res) => {
-    // Fixed base: a malformed Host header must not throw before auth.
+    // Only the path is used, so parse against a fixed base rather than the
+    // client-supplied Host header. A target that still cannot be parsed (e.g. "//")
+    // must answer 400, never throw out of the listener.
     let url: URL;
     try {
       url = new URL(req.url || '/', 'http://localhost');
@@ -170,14 +173,22 @@ export async function startHttpTransport(): Promise<Server> {
       return;
     }
 
-    // node:http does not await this listener. Catch a rejected connect or
-    // handleRequest so one bad request cannot crash the process. The log
-    // stays generic because error text can echo tenant credentials.
-    const fail = (error: unknown): void => {
-      logger.error('MCP request failed', { errorName: error instanceof Error ? error.name : typeof error });
-      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
-      if (!res.writableEnded) res.end(JSON.stringify({ error: 'Internal server error' }));
-    };
+    // Body cap runs only after S2S passes so unauthenticated callers still get 401.
+    const contentLength = Number(req.headers['content-length']);
+    if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BODY_BYTES) {
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32600, message: `Request body exceeds ${MAX_REQUEST_BODY_BYTES} bytes` },
+          id: null,
+        }),
+      );
+      return;
+    }
+
+    const apiKey = isGatewayMode ? headerValue(req.headers['x-bitdefender-api-key']) : undefined;
+    const accessUrl = isGatewayMode ? headerValue(req.headers['x-bitdefender-access-url']) : undefined;
 
     const handle = async () => {
       // SECURITY-CRITICAL invariant: this transport MUST stay stateless
@@ -192,6 +203,7 @@ export async function startHttpTransport(): Promise<Server> {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
+        maxRequestBodySize: MAX_REQUEST_BODY_BYTES,
       });
       res.on('close', () => {
         transport.close();
@@ -201,11 +213,16 @@ export async function startHttpTransport(): Promise<Server> {
       await transport.handleRequest(req, res);
     };
 
+    // node:http does not await this listener. Catch a rejected connect or
+    // handleRequest so one bad request cannot crash the process. The log
+    // stays generic because error text can echo tenant credentials.
+    const fail = (error: unknown): void => {
+      logger.error('MCP request failed', { errorName: error instanceof Error ? error.name : typeof error });
+      if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'application/json' });
+      if (!res.writableEnded) res.end(JSON.stringify({ error: 'Internal server error' }));
+    };
+
     if (isGatewayMode) {
-      const apiKey = headerValue(req.headers['x-bitdefender-api-key']);
-      const accessUrl = headerValue(req.headers['x-bitdefender-access-url']);
-      // Do not fall through to process.env. Gateway mode credentials are
-      // request-scoped; missing headers must not use the container's env.
       if (!apiKey || !accessUrl) {
         res.writeHead(401, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(GATEWAY_CREDENTIALS_UNAUTHORIZED));
@@ -218,7 +235,7 @@ export async function startHttpTransport(): Promise<Server> {
     await handle().catch(fail);
   });
 
-  return new Promise((resolve, reject) => {
+  return new Promise<Server>((resolve, reject) => {
     httpServer.once('error', reject);
     httpServer.listen(port, host, () => {
       httpServer.off('error', reject);
@@ -228,19 +245,18 @@ export async function startHttpTransport(): Promise<Server> {
   });
 }
 
-// Vitest imports this module to call startHttpTransport. Skip the CLI
-// entrypoint there. `node dist/http.js` still starts HTTP or falls through
-// to stdio.
+export const startHttpTransport = startHttpServer;
+
 if (process.env.VITEST !== 'true') {
   const transport = process.env.MCP_TRANSPORT;
   if (transport === 'http') {
-    startHttpTransport().catch((error) => {
+    startHttpServer().catch((error) => {
       logger.error('Fatal startup error', {
         error: error instanceof Error ? error.message : String(error),
       });
       process.exit(1);
     });
   } else {
-    import('./index.js');
+    await import('./index.js');
   }
 }
