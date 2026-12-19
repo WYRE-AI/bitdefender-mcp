@@ -50,7 +50,7 @@ describe('countToolInputElements', () => {
 
   it('builds the McpServer-compatible error result', () => {
     expect(toolInputTooLargeResult()).toEqual({
-      content: [{ type: 'text', text: 'Tool input has more than 10000 values. Send fewer or shorter values.' }],
+      content: [{ type: 'text', text: 'Tool input has more than 10000 values. Remove array elements or object keys.' }],
       isError: true,
     });
   });
@@ -169,7 +169,7 @@ describe('HTTP request limits', () => {
     expect(res.status).toBe(200);
     const result = JSON.parse(res.body).result;
     expect(result.isError).toBe(true);
-    expect(result.content[0].text).toContain('more than 10000 values. Send fewer or shorter values.');
+    expect(result.content[0].text).toContain('more than 10000 values. Remove array elements or object keys.');
     expect(result.content[0].text).not.toContain('bitdefender_list_endpoints');
     expect(dispatch).not.toHaveBeenCalled();
   });
