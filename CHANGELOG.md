@@ -44,3 +44,4 @@ Per-version release notes for tagged releases are published on the [GitHub Relea
 - HTTP 403 messages now use Control Center area names (for example "Incidents" and "Quarantine").
 - `BitdefenderApiArea` now includes `quarantine/computers`. `BitdefenderApiVersion` is added. Incident and quarantine types are exported.
 - Release images are now signed with cosign keyless signing (Sigstore, GitHub OIDC), by digest. The release workflow pin moves to `WYRE-AI/reusable-workflows@4c8ca03`, and the caller grants `actions: read` where it was missing. See "Verifying the image" in the README.
+- Every tool now carries read-only annotations by default (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: true`), exported as `READ_ONLY_ANNOTATIONS` from `src/tools/index.ts`. A tool that sets its own `annotations` keeps them, so any future tool that changes data must declare its own.
