@@ -13,6 +13,11 @@ Per-version release notes for tagged releases are published on the [GitHub Relea
 ### Security
 
 - Bump vite to 7.3.8 (via vitest ^3.2.7) to fix CVE-2026-140097 / GHSA-p4f5-76q4-ffq7 in the dev server (WYREAI-2194).
+- **`cross-spawn` updated to 7.1.2**, which fixes command injection when spawning batch files on Windows
+  (critical). It is a transitive dependency; `npm audit fix` moved it (#12).
+- **The `zod` override lifted from 4.3.6 to `^4.6.6`** (resolves 4.6.7), which fixes "Zod can exhaust memory while
+  validating oversized constrained collections" (affects versions below 4.6.6). The old pin also kept
+  `@modelcontextprotocol/sdk` and `zod-to-json-schema` on the affected version (#12).
 
 ### Fixed
 
