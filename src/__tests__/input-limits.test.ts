@@ -56,12 +56,12 @@ describe('countToolInputElements', () => {
   });
 });
 
-const S2S_SECRET = 'limits-test-secret-91ac';
+const S2S_SECRET = 'limits-test-signing-secret-91acb7de';
 const servers: Server[] = [];
 
-function s2s(): string {
+function s2s(key = S2S_SECRET): string {
   const message = `t=${Math.floor(Date.now() / 1000)}`;
-  return `${message},v1=${createHmac('sha256', S2S_SECRET).update(message).digest('hex')}`;
+  return `${message},v1=${createHmac('sha256', key).update(message).digest('hex')}`;
 }
 
 function post(port: number, headers: Record<string, string>, body: string, declaredLength?: number) {
@@ -99,21 +99,75 @@ async function listen(): Promise<number> {
 
 const OVERSIZED = JSON.stringify({ pad: 'a'.repeat(MAX_REQUEST_BODY_BYTES + 1) });
 
-describe('HTTP request limits', () => {
+describe('HTTP authentication and request limits', () => {
   beforeEach(() => {
-    process.env.CONDUIT_S2S_SECRET = S2S_SECRET;
-    process.env.MCP_HTTP_PORT = '0';
-    process.env.MCP_HTTP_HOST = '127.0.0.1';
-    process.env.AUTH_MODE = 'env';
-    process.env.BITDEFENDER_API_KEY = 'k';
+    vi.stubEnv('CONDUIT_S2S_SECRET', S2S_SECRET);
+    vi.stubEnv('MCP_ALLOW_INSECURE_DEV', undefined);
+    vi.stubEnv('MCP_HTTP_PORT', '0');
+    vi.stubEnv('MCP_HTTP_HOST', '127.0.0.1');
+    vi.stubEnv('AUTH_MODE', 'env');
+    vi.stubEnv('BITDEFENDER_API_KEY', 'k');
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     while (servers.length) {
       const s = servers.pop()!;
       await new Promise<void>((r) => s.close(() => r()));
     }
+  });
+
+  it.each([undefined, '', '  '])('refuses startup with a missing or blank secret (%j)', async (value) => {
+    vi.stubEnv('CONDUIT_S2S_SECRET', value);
+    await expect(listen()).rejects.toThrow(/CONDUIT_S2S_SECRET is empty/);
+  });
+
+  it.each([undefined, '1'])('rejects placeholders with dev flag %j', async (flag) => {
+    vi.stubEnv('CONDUIT_S2S_SECRET', '  ChangeMe  ');
+    vi.stubEnv('MCP_ALLOW_INSECURE_DEV', flag);
+    await expect(listen()).rejects.toThrow(/CONDUIT_S2S_SECRET is a known placeholder/);
+  });
+
+  it.each([undefined, '1'])('rejects a 31-character secret after trimming with dev flag %j', async (flag) => {
+    const secret = 'x'.repeat(31);
+    vi.stubEnv('CONDUIT_S2S_SECRET', ` ${secret} `);
+    vi.stubEnv('MCP_ALLOW_INSECURE_DEV', flag);
+    const startup = listen();
+    await expect(startup).rejects.toThrow(/CONDUIT_S2S_SECRET.*at least 32 characters/);
+    await expect(startup).rejects.not.toThrow(secret);
+  });
+
+  it('starts with a 32-character secret', async () => {
+    vi.stubEnv('CONDUIT_S2S_SECRET', 'x'.repeat(32));
+    expect(await listen()).toBeGreaterThan(0);
+  });
+
+  it('rejects an unknown AUTH_MODE', async () => {
+    vi.stubEnv('AUTH_MODE', 'gatewy');
+    await expect(listen()).rejects.toThrow(/Invalid AUTH_MODE.*env.*gateway/);
+  });
+
+  const listTools = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+
+  it('allows unsigned local development only on loopback with an empty secret', async () => {
+    vi.stubEnv('CONDUIT_S2S_SECRET', '');
+    vi.stubEnv('MCP_ALLOW_INSECURE_DEV', '1');
+    vi.stubEnv('MCP_HTTP_HOST', '0.0.0.0');
+    const port = await listen();
+    expect(servers[0].address()).toMatchObject({ address: '127.0.0.1' });
+    expect((await post(port, {}, listTools)).status).toBe(200);
+  });
+
+  it.each([undefined, '', 'env', 'gateway'])('requires a valid signature with AUTH_MODE %j even with the dev flag', async (mode) => {
+    vi.stubEnv('AUTH_MODE', mode);
+    vi.stubEnv('MCP_ALLOW_INSECURE_DEV', '1');
+    const port = await listen();
+    expect((await post(port, {}, listTools)).status).toBe(401);
+    expect((await post(port, { 'x-gateway-s2s': s2s('w'.repeat(32)) }, listTools)).status).toBe(401);
+    const signed = await post(port, { 'x-gateway-s2s': s2s() }, listTools);
+    expect(signed.status).toBe(200);
+    expect(JSON.parse(signed.body).result.tools.length).toBeGreaterThan(0);
   });
 
   it('returns 413 with a JSON-RPC error for an oversized body with valid S2S', async () => {

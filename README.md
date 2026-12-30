@@ -4,6 +4,26 @@ MCP server for [Bitdefender GravityZone](https://www.bitdefender.com/business/)'
 
 > **New call shape for this catalog:** GravityZone's API is **JSON-RPC 2.0**, not REST - every other Conduit sidecar (Cork, CyberQP, Slide, UniFi, Cisco Duo) calls a conventional REST API. See [Authentication](#authentication) and [JSON-RPC shape](#json-rpc-shape) below.
 
+## Deployment models
+
+### Behind Conduit (supported)
+
+Conduit runs bitdefender-mcp as a container sidecar and calls it through the Conduit gateway. The gateway signs every `/mcp` request with `X-Gateway-S2S`. Behind Conduit, `CONDUIT_S2S_SECRET` is the per-vendor key Conduit issues, not a shared master secret. This is the supported production path.
+
+### Self-hosted Node container (supported, with S2S)
+
+Set `MCP_TRANSPORT=http` and `CONDUIT_S2S_SECRET`. Use `AUTH_MODE=env` with `BITDEFENDER_API_KEY` and `BITDEFENDER_ACCESS_URL`, or `AUTH_MODE=gateway` for per-request credentials. Every `/mcp` request must carry a valid `X-Gateway-S2S` header signed with `CONDUIT_S2S_SECRET`. Missing or invalid signatures return 401. Use `/health` for a health check (no credentials required).
+
+The HTTP server refuses to start if the secret is missing, empty, a known placeholder, or shorter than 32 characters after trimming. For local development only, `MCP_ALLOW_INSECURE_DEV=1` allows an empty or missing secret and forces the listener to `127.0.0.1`.
+
+### Self-hosted Cloudflare Worker
+
+Not supported. This repo does not ship a Cloudflare Workers entry.
+
+### Durable Objects
+
+This repo does not ship a Durable Object entry.
+
 ## Authentication
 
 GravityZone authenticates with **HTTP Basic Authentication** (RFC 2617): the API key is sent as the **username**, with an **empty password** - `Authorization: Basic base64(apiKey + ":")`. This is also a new shape for this catalog - every other static-key connector here (Cork, CyberQP, Slide, UniFi) sends a custom `X-Vendor-Api-Key` header that the sidecar turns into a Bearer token; GravityZone has no bearer-token concept at all.
@@ -37,15 +57,16 @@ Rate limit: **10 requests/second per API key**; GravityZone returns `429` (JSON-
 | `BITDEFENDER_API_KEY` | API key generated in Control Center, with the Network/Policies/Reports/Incidents/Quarantine areas selected. |
 | `BITDEFENDER_ACCESS_URL` | The account's Control Center Access URL (e.g. `https://cloud.gravityzone.bitdefender.com`). |
 | `MCP_TRANSPORT` | `stdio` (default) or `http`. |
-| `AUTH_MODE` | `env` (default, reads the two vars above) or `gateway` (credentials arrive per-request via the `X-Bitdefender-Api-Key` / `X-Bitdefender-Access-Url` headers, injected by the Conduit gateway). |
-| `CONDUIT_S2S_SECRET` | When set, the HTTP transport requires a valid `X-Gateway-S2S` header (Conduit sidecar auth) on every `/mcp` request. |
+| `AUTH_MODE` | `env` (default, reads the two vars above) or `gateway` (credentials arrive per-request via the `X-Bitdefender-Api-Key` / `X-Bitdefender-Access-Url` headers, injected by the Conduit gateway). Unset or empty defaults to `env`. Any other value prevents HTTP startup. |
+| `CONDUIT_S2S_SECRET` | Signing key required for HTTP. Must be at least 32 characters after trimming. Known placeholders are rejected. Stdio does not use this key. |
+| `MCP_ALLOW_INSECURE_DEV` | Set to `1` only for local development without a secret. This skips signature checks and overrides `MCP_HTTP_HOST` with `127.0.0.1`. A configured key still requires signatures. |
 | `LOG_LEVEL` | `debug` \| `info` (default) \| `warn` \| `error`. |
 
 ### Request limits
 
 - `BITDEFENDER_MAX_UPSTREAM_BYTES` caps each GravityZone response at 16 MiB (16777216 bytes) by default, enforced while streaming before JSON parsing. Positive values are capped at 128 MiB (134217728 bytes); missing, blank, invalid, or non-positive values fall back to the default.
 
-- HTTP request bodies are capped at 256 KiB (262144 bytes). After the `X-Gateway-S2S` check passes, a `Content-Length` above the cap returns 413 with a JSON-RPC error; bodies without `Content-Length` are capped by the MCP SDK transport. Unauthenticated requests still get 401 first.
+- HTTP request bodies are capped at 256 KiB (262144 bytes). After the `X-Gateway-S2S` check passes, a `Content-Length` above the cap returns 413 with a JSON-RPC error; bodies without `Content-Length` are capped by the MCP SDK transport. Missing or invalid signatures return 401 before the size check.
 - `tools/call` arguments are capped at 10,000 elements (every array item and object key at any depth). Larger inputs return an `isError` tool result and are never dispatched.
 
 These limits address CVE-2026-111768 / GHSA-46jr-4wx8-v453 (memory exhaustion during validation) and GHSA-f897-62hf-6gxq (no request body / batch cap).
@@ -122,7 +143,8 @@ npm run lint   # tsc --noEmit
 
 ```bash
 docker build -t bitdefender-mcp .
-docker run -p 8080:8080 -e BITDEFENDER_API_KEY=... -e BITDEFENDER_ACCESS_URL=... bitdefender-mcp
+docker run -p 8080:8080 -e AUTH_MODE=env -e CONDUIT_S2S_SECRET \
+  -e BITDEFENDER_API_KEY -e BITDEFENDER_ACCESS_URL bitdefender-mcp
 ```
 
 ## Verifying the image
